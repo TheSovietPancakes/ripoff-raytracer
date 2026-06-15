@@ -1,0 +1,6 @@
+*.spv
+debug
+build
+.vscode
+CMakeFiles
+CMakeCache.txt

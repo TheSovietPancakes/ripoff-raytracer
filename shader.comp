@@ -1,0 +1,209 @@
+#version 450
+
+#define PI 3.14159265359
+#define TAU 6.28318530718
+#define EPSILON 0.00001
+#define BOUNCE_COUNT 50
+#define NUM_RAYS 100
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct Material {
+  vec4 albedo;
+  vec4 emissionColor;
+  float emission; // Gives off light
+  float _pad[3];
+};
+
+struct Sphere {
+  Material material;
+  vec4 position;
+  float radius;
+  float _pad[3];
+};
+
+layout(std430, binding = 0) buffer Output {
+  uint pixels[];
+};
+
+layout(std430, binding = 1) buffer Scene {
+  Sphere spheres[];
+};
+
+layout(push_constant) uniform Push {
+  int sphereCount;
+} pc;
+
+struct Ray {
+  vec3 origin;
+  vec3 direction;
+};
+
+struct HitInfo {
+  bool didHit;
+  float dist;
+  vec3 hitPoint;
+  vec3 normal;
+  Material material;
+};
+
+float RandomValue01(inout uint state) {
+  state = state * 747796405u + 2891336453u;
+  uint result = ((state >> ((state >> 28) + 4)) ^ state) * 277803737u;
+  result = (result >> 22) ^ result;
+  return float(result) / 4294967295.0;
+}
+
+float RandomNormal(inout uint state) {
+  float theta = TAU * RandomValue01(state);
+  float u = max(RandomValue01(state), EPSILON);
+  float rho = sqrt(-2 * log(u));
+  return rho * cos(theta);
+}
+
+HitInfo RaySphereIntersection(Ray r, Sphere s) {
+  HitInfo hit;
+  hit.didHit = false;
+  hit.dist = 0.0;
+  hit.hitPoint = vec3(0.0, 0.0, 0.0);
+  hit.normal = vec3(0.0, 0.0, 0.0);
+  vec3 offsetRayOrigin = r.origin - s.position.xyz;
+
+  float a = dot(r.direction, r.direction);
+  float b = 2.0 * dot(offsetRayOrigin, r.direction);
+  float c = dot(offsetRayOrigin, offsetRayOrigin) - s.radius * s.radius;
+  float discriminant = b * b - 4.0 * a * c;
+
+  if (discriminant < 0.0) {
+    return hit;
+  }
+
+  float sqrtD = sqrt(discriminant);
+  float t;
+  float t0 = (-b - sqrtD) / (2.0 * a);
+  float t1 = (-b + sqrtD) / (2.0 * a);
+
+  if (t0 > EPSILON)
+      t = t0;
+  else if (t1 > EPSILON)
+      t = t1;
+  else
+      return hit;
+
+  hit.didHit = true;
+  hit.dist = t;
+  hit.hitPoint = r.origin + t * r.direction;
+  hit.normal = normalize(hit.hitPoint - s.position.xyz);
+
+  hit.material = s.material;
+  return hit;
+}
+
+HitInfo CalculateRayCollision(Ray r) {
+  HitInfo closestHit;
+  closestHit.didHit = false;
+  closestHit.dist = 0.0;
+  closestHit.hitPoint = vec3(0.0, 0.0, 0.0);
+  closestHit.normal = vec3(0.0, 0.0, 0.0);
+
+  for (int i = 0; i < pc.sphereCount; i++) {
+    HitInfo currentHit = RaySphereIntersection(r, spheres[i]);
+    if (currentHit.didHit && (!closestHit.didHit || currentHit.dist < closestHit.dist)) {
+      closestHit = currentHit;
+      closestHit.material = spheres[i].material;
+    }
+  }
+
+  return closestHit;
+}
+
+vec3 RandomDirection(inout uint seed) {
+  float x = RandomNormal(seed);
+  float y = RandomNormal(seed);
+  float z = RandomNormal(seed);
+  vec3 pointInCube = vec3(x, y, z);
+  return normalize(pointInCube);
+}
+
+vec3 RandomHemisphereDirection(vec3 normal, inout uint seed) {
+  vec3 dir = RandomDirection(seed);
+  return dir * sign(dot(normal, dir));
+}
+
+vec3 pow3(vec3 base, float exponent) {
+  return vec3(pow(base.x, exponent), pow(base.y, exponent), pow(base.z, exponent));
+}
+
+vec3 lerp(vec3 a, vec3 b, float t) {
+  return mix(a, b, t);
+}
+
+vec3 GetEnvironmentLight(Ray r) {
+  const vec3 SkyColorHorizon = vec3(0.5, 0.7, 1.0);
+  const vec3 SkyColorZenith = vec3(0.0, 0.2, 0.8);
+  const vec3 GroundColor = vec3(0.2, 0.2, 0.2);
+  const vec3 SunLightDirection = vec3(0.0, 0.0, -1.0);
+  const float SunFocus = 100.0;
+  const float SunIntensity = 1.0;
+
+  float skyGradientT = pow(smoothstep(0, 0.4, -r.direction.y), 0.35);
+  vec3 skyGradient = lerp(SkyColorHorizon, SkyColorZenith, skyGradientT);
+  float sun = pow(max(0, dot(-r.direction, -SunLightDirection)), SunFocus) * SunIntensity;
+
+  float groundToSkyT = smoothstep(-0.01, 0, -r.direction.y);
+  float sunMask = groundToSkyT >= 1 ? 1 : 0;
+  return lerp(GroundColor, skyGradient, groundToSkyT) + sun * sunMask;
+  // return vec3(0.0, 0.0, 0.0);
+}
+
+vec3 Trace(Ray r, inout uint seed) {
+  vec3 incomingLight = vec3(0.0,0.0,0.0);
+  vec3 rayColor = vec3(1.0,1.0,1.0);
+
+  for (int i = 0; i <= BOUNCE_COUNT; i++) {
+    HitInfo hitInfo = CalculateRayCollision(r);
+    if (hitInfo.didHit) {
+      r.origin = hitInfo.hitPoint + hitInfo.normal * EPSILON;
+      r.direction = normalize(hitInfo.normal + RandomDirection(seed));
+      vec3 emittedLight = hitInfo.material.emission * hitInfo.material.emissionColor.xyz;
+      incomingLight += emittedLight * rayColor;
+      rayColor *= hitInfo.material.albedo.xyz;
+    } else {
+      incomingLight += GetEnvironmentLight(r) * rayColor;
+      break;
+    }
+  }
+  return incomingLight;
+}
+
+void main() {
+  const uint width = 1080;
+  const uint height = 1080;
+
+  uint x = gl_GlobalInvocationID.x;
+  uint y = height - 1 - gl_GlobalInvocationID.y;
+
+  if (x >= width || y >= height || x < 0 || y < 0)
+    return;
+
+  uint idx = y * width + x;
+
+  vec2 p = (vec2(x, y) + 0.5) / float(width);
+
+  Ray ray;
+  ray.origin = vec3(0.0, 0.0, 0.0);
+  ray.direction = normalize(vec3(p.x - 0.5, p.y - 0.5, 1.0));
+
+  vec3 totalIncomingLight = vec3(0.0, 0.0, 0.0);
+  for (int rayIndex = 0; rayIndex < NUM_RAYS; rayIndex++) {
+    uint seed = idx ^ (rayIndex * 1103515245 + 12345);
+    totalIncomingLight += Trace(ray, seed);
+  }
+  vec3 c = totalIncomingLight / float(NUM_RAYS);
+  c = clamp(c, 0.0, 1.0);
+  pixels[idx] =
+    (255u << 24) |
+    (uint(c.x * 255.0) << 16) |
+    (uint(c.y * 255.0) << 8) |
+    uint(c.z * 255.0);
+}
